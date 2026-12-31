@@ -1,0 +1,2 @@
+celery[redis]==5.7.0
+langfuse==3.15.0

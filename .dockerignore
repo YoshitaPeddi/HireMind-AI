@@ -4,3 +4,4 @@
 !web/
 !web/*
 test*.py
+!services.txt

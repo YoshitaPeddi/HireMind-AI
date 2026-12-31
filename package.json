@@ -1,0 +1,7 @@
+{
+  "name": "hiremind-studio",
+  "private": true,
+  "scripts": {"build":"esbuild web/studio.jsx --bundle --minify --legal-comments=inline --outfile=web/studio.js"},
+  "dependencies":{"livekit-client":"2.26.3","react":"19.3.1","react-dom":"19.3.1"},
+  "devDependencies":{"esbuild":"0.28.2"}
+}

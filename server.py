@@ -11,7 +11,11 @@ from starlette.responses import JSONResponse
 from sqlalchemy import select
 from engine import BANK,run_sql,run_python
 from storage import db,runs,member,account,ROOT,init,users
-from workflow import prepare,pipeline,seed
+from workflow import prepare,seed
+from storage import checkpoints
+import jobs,knowledge,rooms
+from speech import speech_ready,transcribe
+from starlette.concurrency import run_in_threadpool
 
 @asynccontextmanager
 async def lifespan(app):
@@ -63,13 +67,29 @@ class Answer(BaseModel):
     answer:str=Field(max_length=4000)
 
 def public(s):
-    return {k:v for k,v in s.items() if k!='context'}
+    return {k:v for k,v in s.items() if k not in ('memory','context')}
 
 @app.get('/api/home')
 def home(user=Depends(member)):
     with db.connect() as c:
         sessions=[public(json.loads(r[0])) for r in c.execute(select(runs.c.data).where(runs.c.owner==user['id']).order_by(runs.c.created.desc()))]
-    return dict(name=user['name'],focus=user['focus'],tracks=list(BANK),sessions=sessions,ai=local_ai.ready())
+    return dict(livekit=rooms.enabled(),semantic=bool(knowledge.available()),speech=speech_ready(),worker=bool(jobs.queue),name=user['name'],focus=user['focus'],tracks=list(BANK),sessions=sessions,ai=local_ai.ready())
+
+@app.post('/api/room')
+async def room(user=Depends(member)):
+    if not rooms.enabled(): raise HTTPException(400,'LiveKit unavailable')
+    try: return await rooms.create()
+    except Exception: raise HTTPException(503,'Check your local LiveKit server.')
+
+@app.post('/api/speech')
+async def speech(req:Request,user=Depends(member)):
+    if not speech_ready(): raise HTTPException(400,'Install the offline speech pack first.')
+    raw=bytearray()
+    async for piece in req.stream():
+        raw.extend(piece)
+        if len(raw)>2000000: raise HTTPException(413,'Record at most 60 seconds.')
+    try: return {'text':await run_in_threadpool(transcribe,bytes(raw))}
+    except ValueError: raise HTTPException(400,'Record mono 16 kHz PCM WAV audio.')
 
 @app.post('/api/pdf')
 async def extract(request:Request):
@@ -87,13 +107,19 @@ async def extract(request:Request):
 def start(p:Setup,user=Depends(member)):
     if p.track not in BANK: raise HTTPException(400,'Unknown track')
     if p.ai and not local_ai.ready(): raise HTTPException(400,'Local model unavailable')
+    memory={}
+    with db.connect() as c:
+        for row in c.scalars(select(runs.c.data).where(runs.c.owner==user['id']).order_by(runs.c.created.desc()).limit(30)):
+            past=json.loads(row)
+            if past['track']==p.track and past['score'] is not None:
+                for x in reversed(past['items']): memory.setdefault(str(x['index']),x['score'])
     try:
-        items=prepare(p)
+        items=prepare(p,memory)
     except Exception:
         raise HTTPException(502,'Question generation failed. Retry or turn off AI feedback.')
     s=dict(id=uuid.uuid4().hex,date=datetime.now(timezone.utc).isoformat(),track=p.track,
            items=items,step=0,score=None,ai=p.ai and not p.track.endswith(' Lab'),
-           context=[])
+           context=[],memory=memory)
     with db.begin() as c:
         c.execute(runs.insert().values(id=s['id'],owner=user['id'],step=0,created=s['date'],data=json.dumps(s)))
     return public(s)
@@ -101,6 +127,8 @@ def start(p:Setup,user=Depends(member)):
 @app.delete('/api/session/{sid}')
 def delete(sid:str,user=Depends(member)):
     with db.begin() as c:
+        own=select(runs.c.id).where(runs.c.id==sid,runs.c.owner==user['id'])
+        c.execute(checkpoints.delete().where(checkpoints.c.id.in_(own)))
         c.execute(runs.delete().where(runs.c.id==sid,runs.c.owner==user['id']))
     return {'ok':True}
 
@@ -109,6 +137,7 @@ def submit(sid:str,action:str,p:Answer,user=Depends(member)):
     match=(runs.c.id==sid)&(runs.c.owner==user['id'])
     with db.connect() as c:
         row=c.scalar(select(runs.c.data).where(match))
+        state=c.scalar(select(checkpoints.c.state).where(checkpoints.c.id==sid)) if row else None
     if not row: raise HTTPException(404,'Session missing')
     s=json.loads(row)
     if s['step']!=p.step or s['score'] is not None: raise HTTPException(409,'Refresh to load the latest session.')
@@ -120,13 +149,16 @@ def submit(sid:str,action:str,p:Answer,user=Depends(member)):
         s.update(ai=False,context=[])
     elif action!='answer': raise HTTPException(400,'Unknown action')
     try:
-        s=pipeline.invoke(dict(session=s,answer=a))['session']
+        s.setdefault('memory',{})
+        s,new_state=jobs.dispatch(s,a,state)
     except Exception:
         if not s['ai']: raise
         raise HTTPException(502,'AI review unavailable. Retry or switch to local feedback.')
     with db.begin() as c:
         if not c.execute(runs.update().where(match,runs.c.step==p.step).values(data=json.dumps(s),step=s['step'])).rowcount:
             raise HTTPException(409,'Session changed. Refresh.')
+        c.execute(checkpoints.delete().where(checkpoints.c.id==sid))
+        if new_state: c.execute(checkpoints.insert().values(id=sid,state=new_state))
     return public(s)
 
 app.mount('/',StaticFiles(directory=ROOT/'web',html=True))

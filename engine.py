@@ -1,5 +1,6 @@
 import re, json, sqlite3
 from questions import QUESTIONS
+from knowledge import EXTRA
 from coding import LAB,run_python
 
 # Each rubric consists of three groups of alternative terms and a study note.
@@ -29,6 +30,8 @@ BANK = {
 (q, ("situation|task|when|team,i |action|decided,result|improved|learned|%|reduced", "Describe the situation, your specific action and a measurable result or lesson."))
 for q in ["Tell me about a disagreement with a teammate.", "Describe a deadline you missed.", "When did you take ownership of an unfamiliar problem?", "Tell me about feedback that changed your approach.", "Describe a project you are proud of."]]
 }
+for track,entries in EXTRA.items():
+    BANK[track].extend((q,(keys,note)) for q,keys,note,_ in entries)
 DATA = [[('Ada',90),('Sam',60),('Jo',80),('Tia',90)], [('Ali',79),('Ria',80),('May',98)]]
 BANK["Python Lab"]=[(q,("",hint)) for q,arg,cases,hint in LAB]
 BANK["SQL Lab"] = [(q, ("",hint)) for q,hint in [
@@ -67,7 +70,7 @@ def plan(track, resume, job):
         return len(words & terms(resume))+2*len(words & terms(job))
     order=list(range(len(BANK[track])))
     if not track.endswith(' Lab'): order.sort(key=rank,reverse=True)
-    return [dict(index=i,q=BANK[track][i][0]) for i in order]
+    return [dict(index=i,q=BANK[track][i][0]) for i in order[:5]]
 
 def review(s, answer):
     item=s['items'][s['step']]
@@ -93,12 +96,12 @@ def review(s, answer):
         result=json.loads(local_ai.generate(
             'Evaluate the candidate answer against the reference. Give zero for unrelated answers. Return JSON with score (integer 0 to 100), feedback (one concrete improvement or strength) and followup (one related question if below 75, otherwise empty string).',
             dict(question=original,asked=item['q'],answer=answer[:1500],reference=hint,
-                 study_notes=[r['body'] for r in s.get('sources',[]) if r['id']==f"{s['track']} / {i+1}"])))
+                 study_notes=[r['body'] for r in s.get('sources',[])[:2]],tool_evidence=s.get('tool_evidence',''))))
         score=max(0,min(100,int(result['score'])))
         note=str(result['feedback']).strip()[:800]
         if s['track']!='Behavioral' and matches(keys)==0:
             terms=lambda text: set(re.findall(r'[a-z_]{4,}',text.lower()))-{'what','when','would','your','this','that','does','with','from','have','about'}
-            if not terms(answer) & terms(original+' '+hint):
+            if not terms(answer) & terms(original+' '+hint) and s.get('semantic_match',0)<0.48:
                 return 0,'I could not connect the answer to the expected concepts. '+hint,original
             if score>60:
                 return 50,'Check your explanation against this reference: '+hint,original

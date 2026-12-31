@@ -1,5 +1,8 @@
 import hashlib, math, re, json
 from local_ai import generate
+import knowledge
+import time, os, logging, local_ai, functools
+from observability import span
 from typing import TypedDict
 from sqlalchemy import func, select
 from langgraph.graph import StateGraph, START, END
@@ -22,15 +25,32 @@ def seed():
                 if not c.scalar(select(docs.c.id).where(docs.c.id==key)):
                     c.execute(docs.insert().values(id=key,track=track,body=note,embedding=embed(q+' '+note)))
 
-def retrieve(track,text):
+def lexical_db_search(track,text):
     v=embed(text)
     distance=docs.c.embedding.cosine_distance(v) if pg else func.vec_distance_cosine(docs.c.embedding,v)
     with db.connect() as c:
         return [dict(r) for r in c.execute(select(docs.c.id,docs.c.body).where(
             docs.c.track==track).order_by(distance).limit(2)).mappings()]
 
-def prepare(p):
+def retrieve(track,text):
+    hits=knowledge.search(track,text)
+    if hits and hits[0]['method']=='lexical':
+        # Include a vector-database candidate when local model files are absent.
+        for r in lexical_db_search(track,text):
+            if not any(x['id']==r['id'] for x in hits):
+                hits.append(dict(**r,method='hashed vector',chunk=1))
+                break
+    return hits
+
+def prepare(p,memory=None):
     items=plan(p.track,p.resume,p.job)
+    if memory and not p.track.endswith(' Lab'):
+        # Revisit two weak topics and introduce unseen questions.
+        indices=[int(k) for k,v in sorted(memory.items(),key=lambda pair:pair[1]) if v<65][:2]
+        indices.extend(x['index'] for x in items if x['index'] not in indices and (p.resume or p.job))
+        indices.extend(i for i in range(len(BANK[p.track])) if str(i) not in memory and i not in indices)
+        indices.extend(i for i in range(len(BANK[p.track])) if i not in indices)
+        items=[dict(index=i,q=BANK[p.track][i][0]) for i in indices[:5]]
     if p.ai and (p.resume.strip() or p.job.strip()) and not p.track.endswith(' Lab'):
         original=[x['q'] for x in items]
         references=retrieve(p.track,p.job+' '+p.resume+' '+original[0])
@@ -58,13 +78,81 @@ class Turn(TypedDict,total=False):
     answer:str
     result:tuple
     sources:list
+    evidence:str
+    events:list
+    retry:int
+    decision:str
+    semantic_match:float
+
+def current(t):
+    s=t['session']
+    item=s['items'][s['step']]
+    return s,item,BANK[s['track']][item['index']]
 
 def librarian(t):
-    s=t['session']
-    return dict(sources=retrieve(s['track'],s['items'][s['step']]['q']+' '+t['answer'][:300]))
+    s,item,(q,(_,hint))=current(t)
+    query=q+' '+item['q'][:180]+' '+t['answer'][:160]
+    hits=retrieve(s['track'],query)
+    similarity=0.
+    if knowledge.available() and t['answer'] and s['ai']:
+        try:
+            a,b=knowledge.encode([hint,t['answer'][:800]])
+            similarity=float(a@b)
+        except Exception: pass
+    return dict(sources=hits,semantic_match=similarity)
+
+def researcher(t):
+    s,item,(q,(_,hint))=current(t)
+    tools={'lookup':'Search the study library for a concept','prior':'Read the previous score for this topic','rubric':'Read the grading reference'}
+    call={'tool':'rubric','query':q}
+    try:
+        request=json.loads(local_ai.generate('Select one listed tool for the evaluator. Return tool and a short search query as JSON.',
+            dict(tools=tools,topic=q,answer=t['answer'][:500],has_prior=str(item['index']) in s.get('memory',{}))))
+        if request.get('tool') in tools and isinstance(request.get('query'),str): call=request
+    except Exception:
+        logging.warning('Tool selection failed. Using the rubric.')
+    name=call['tool']
+    if name=='lookup':
+        extra=knowledge.search(s['track'],call['query'][:150] or q,1)[0]
+        evidence=extra['body']
+    elif name=='prior':
+        evidence='Prior practice score (do not grade on this): '+str(s.get('memory',{}).get(str(item['index']),'unknown'))
+    else: evidence=hint
+    return dict(evidence=evidence,events=t['events']+[dict(node='tool',action=name)])
 
 def assess(t):
-    return dict(result=review({**t['session'],'sources':t.get('sources',[])},t['answer']))
+    return dict(result=review({**t['session'],'sources':t.get('sources',[]),
+                              'tool_evidence':t.get('evidence',''),'semantic_match':t.get('semantic_match',0)},t['answer']))
+
+def critic(t):
+    s,item,(q,(_,hint))=current(t)
+    score,note,follow=t['result']
+    verdict='accept'
+    if score and s['ai'] and t['answer']:
+        try:
+            audit=json.loads(local_ai.generate('Verify the draft feedback against the actual answer. Accept valid feedback. Retry if the score is unsupported. Revise if feedback invents claims. Return verdict and one reason as JSON.',
+               dict(question=q,reference=hint,answer=t['answer'][:800],draft=dict(score=score,feedback=note))))
+            verdict=audit.get('verdict','accept')
+            if verdict not in ('accept','retry','revise'): verdict='accept'
+        except Exception: verdict='revise'
+    if verdict=='retry' and not t.get('retry'):
+        return dict(retry=1,decision='retry',evidence='Reassess only what the answer states. '+hint,
+                    events=t['events']+[dict(node='audit',action='retry')])
+    if verdict!='accept':
+        score=min(score,60)
+        note='Review needed. Compare your answer with the reference: '+hint
+        follow=q
+    return dict(result=(score,note,follow),decision='finish',events=t['events']+[dict(node='audit',action=verdict)])
+
+def timed(name,fn):
+    @functools.wraps(fn)
+    def run(t):
+        start=time.perf_counter()
+        with span(name):
+            changes=fn(t)
+        changes['events']=changes.get('events',t.get('events',[]))+[dict(node=name,ms=round(1000*(time.perf_counter()-start)))]
+        return changes
+    return run
 
 def interviewer(t):
     s=t['session']
@@ -99,11 +187,16 @@ def coach(t):
     return dict(session=s)
 
 graph=StateGraph(Turn)
-for name,node in [('library',librarian),('evaluator',assess),('code_tests',assess),('interviewer',interviewer),('coach',coach)]:
-    graph.add_node(name,node)
+for name,node in [('library',librarian),('researcher',researcher),('evaluator',assess),('critic',critic),
+                  ('code_tests',assess),('interviewer',interviewer),('coach',coach)]:
+    graph.add_node(name,timed(name,node))
 graph.add_conditional_edges(START,lambda t:'code_tests' if t['session']['track'].endswith(' Lab') else 'library')
-graph.add_edge('library','evaluator')
-for source in ('code_tests','evaluator'): graph.add_edge(source,'interviewer')
+graph.add_conditional_edges('library',lambda t:'researcher' if t['session']['ai'] and t['answer'] else 'evaluator')
+graph.add_edge('researcher','evaluator')
+graph.add_conditional_edges('evaluator',lambda t:'critic' if t['session']['ai'] else 'interviewer')
+graph.add_conditional_edges('critic',lambda t:'evaluator' if t['decision']=='retry' else 'interviewer')
+graph.add_edge('code_tests','interviewer')
 graph.add_conditional_edges('interviewer',lambda t:'coach' if t['session']['step']==len(t['session']['items']) else END)
 graph.add_edge('coach',END)
 pipeline=graph.compile()
+

@@ -3,3 +3,8 @@ __pycache__/
 .env
 *.sqlite3*
 models/
+node_modules/
+*.log
+*.wav
+.env.*
+!.env.example

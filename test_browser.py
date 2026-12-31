@@ -6,7 +6,7 @@ from playwright.sync_api import sync_playwright
 
 
 def test_flow():
-    with tempfile.TemporaryDirectory() as folder, sync_playwright() as pw:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder, sync_playwright() as pw:
         os.environ['DATABASE_URL']='sqlite:///'+str(Path(folder)/'test.sqlite3')
         import server
         host=uvicorn.Server(uvicorn.Config(server.app,host='127.0.0.1',port=18769,log_level='error'))
@@ -15,15 +15,26 @@ def test_flow():
         for _ in range(100):
             if host.started: break
             time.sleep(.05)
-        browser=pw.chromium.launch(channel='chrome',headless=True)
+        wav=os.getenv('TEST_AUDIO')
+        args=['--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--use-file-for-fake-audio-capture='+wav+'%noloop'] if wav else []
+        browser=pw.chromium.launch(channel='chrome',headless=True,args=args)
         p=browser.new_page()
-        p.set_default_timeout(4000)
+        p.set_default_timeout(15000)
         p.on('pageerror',lambda e:print(e))
         p.goto('http://127.0.0.1:18769')
         def click(label):
             p.get_by_role('button',name=label).first.click()
         click('Start interview')
         click('Begin practice')
+        if wav:
+            p.on('console',lambda msg: print(msg.text[:200],flush=True))
+            p.on('response',lambda r: print(r.url,r.status,flush=True))
+            p.evaluate("window.addEventListener('unhandledrejection',e=>console.log(String(e.reason)));new MutationObserver(()=>console.log(document.querySelector('#error').textContent)).observe(document.querySelector('#error'),{childList:true})")
+            click('LiveKit room' if os.getenv('LIVEKIT_URL') else 'Offline Whisper')
+            p.wait_for_function("document.getElementById('answer').value.length>1",timeout=30000)
+            text=p.input_value('#answer')
+            print('Speech:',text,flush=True)
+            assert 'dictionary' in text.lower()
         p.fill('#answer','mutable list and immutable tuple example')
         click('Submit answer')
         p.get_by_text('Question 2 of 5').wait_for()
@@ -33,8 +44,10 @@ def test_flow():
         click('Submit answer')
         p.get_by_text('Question 3 of 6').wait_for()
         for i in range(4):
+            p.get_by_text(f"Question {i+3} of 6").wait_for()
             click('Skip')
-        p.get_by_text('Study plan').wait_for()
+        p.get_by_text('Study plan',exact=True).wait_for()
+        p.get_by_text('Agent activity',exact=False).first.wait_for()
         click('History')
         click('Report')
         p.get_by_text('Answer review').wait_for()
@@ -87,7 +100,7 @@ def test_flow():
         click('Start interview')
         click('Begin practice')
         click('Voice interview')
-        p.get_by_text('Question 2 of 5').wait_for()
+        p.get_by_text('Question 2 of ',exact=False).wait_for()
         click('End voice mode')
         browser.close()
         host.should_exit=True

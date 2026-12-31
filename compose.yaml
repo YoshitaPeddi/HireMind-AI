@@ -11,11 +11,26 @@ services:
       interval: 3s
       timeout: 3s
       retries: 20
+  broker:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+  worker:
+    build: .
+    command: ["celery", "-A", "jobs:queue", "worker", "--pool=solo", "--loglevel=warning"]
+    environment:
+      HIREMIND_REDIS: redis://broker:6379/0
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/hiremind
+    depends_on:
+      broker:
+        condition: service_started
+      db:
+        condition: service_healthy
   app:
     build: .
     ports:
       - "127.0.0.1:8765:8765"
     environment:
+      HIREMIND_REDIS: redis://broker:6379/0
       DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/hiremind
 
     depends_on:

@@ -32,6 +32,7 @@ tokens=Table('logins',meta,Column('digest',String,primary_key=True),
 runs=Table('interviews',meta,Column('id',String,primary_key=True),
            Column('owner',ForeignKey('members.id'),index=True),Column('step',Integer),
            Column('created',String),Column('data',Text))
+checkpoints=Table('agent_checkpoints',meta,Column('id',ForeignKey('interviews.id'),primary_key=True),Column('state',Text))
 docs=Table('knowledge',meta,Column('id',String,primary_key=True),Column('track',String),
            Column('body',Text),Column('embedding',Vector(256) if pg else LargeBinary))
 hasher=PasswordHasher()

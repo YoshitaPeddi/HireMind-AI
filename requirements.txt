@@ -9,3 +9,4 @@ psycopg[binary]==3.3.11
 python-dotenv==1.2.5
 SQLAlchemy==2.1.10
 sqlite-vec==0.1.9
+langgraph-checkpoint-sqlite==3.2.0
