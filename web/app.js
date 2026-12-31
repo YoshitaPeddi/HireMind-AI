@@ -11,6 +11,7 @@ const details=[
 ]
 let data,current,recording,timer
 function show(html){
+ window.stopLocal?.();window.unmountStudio?.()
  window.speechSynthesis?.cancel()
  recording?.abort()
  $('app').innerHTML=html
@@ -29,17 +30,6 @@ async function api(path,body,method){
  return result
 }
 window.onunhandledrejection=e=>warn(e.reason.message)
-function wave(){
- let bars=''
- for(let i=0;i<66;i++){
- const x=i*8,h=6+Math.pow(Math.sin(i*.65),2)*30+Math.exp(-Math.pow((i-33)/15,2))*(70+140*Math.pow(Math.sin(i*.18),2))
- bars+='<rect rx="3" x="'+x+'" y="'+(150-h/2+19*Math.sin(i*.19))+'" width="5.6" height="'+h+'" fill="hsl('+(7+i*.28)+' 95% '+(55+i*.15)+'%)"/>'
- }
- return '<svg aria-hidden="true" class="wave" viewBox="0 0 520 300">'+bars+'</svg>'
-}
-function entries(all){
- return data.sessions.slice(0,all?undefined:3).map((s,i)=>`<div class="entry row"><div><strong>${esc(s.track)}</strong><small>${new Date(s.date).toLocaleString()}</small></div><span class="tag push">${s.score===null?s.step+' / '+s.items.length:s.score+'%'}</span><button class="outline" onclick="openSession(data.sessions[${i}])">${s.score===null?'Resume':'Report'} →</button>${all?'<button onclick="removeSession('+i+')">Delete</button>':''}</div>`).join('')||'<p>Your interviews will appear here.</p>'
-}
 async function removeSession(i){
  if(confirm('Delete this interview and all its answers?')){
  await api('session/'+data.sessions[i].id,undefined,'DELETE')
@@ -53,20 +43,15 @@ async function home(all=false){
  $('mode').textContent=data.ai?'Offline AI ready':'Local practice'
  $('overview').className=all?'':'active'
  $('history').className=all?'active':''
- if(all)return show('<h1>Interview history</h1><p>Saved in your profile.</p>'+entries(true))
- const done=data.sessions.filter(s=>s.score!==null)
- const stats=[['Completed',done.length],['Questions answered',data.sessions.flatMap(s=>s.items).filter(x=>x.answer).length],['In progress',data.sessions.length-done.length]]
- show(`<section class="hero">${wave()}<div class="kicker">Interview studio</div><h1>Ready to practice?</h1><p>Choose a track, answer at your own pace and get a review you can revisit.</p><button class="primary" onclick="setup(data.tracks.indexOf(data.focus))">Start interview &nbsp; →</button></section>
- <div class="grid stats">${stats.map(([label,n])=>'<div class="card"><small>'+label+'</small><div class="stat">'+n+'</div></div>').join('')}</div>
- <h2>Practice tracks</h2><div class="grid">${data.tracks.map((t,i)=>`<button class="card track" onclick="setup(${i})"><span class="symbol">${details[i][0]}</span><h3>${esc(t)} ↗</h3><small>${details[i][1]}</small></button>`).join('')}</div>
- <div class="row"><h2>Recent interviews</h2><button class="push" onclick="home(true)">View all →</button></div>${entries(false)}`)
+ show('<div id="studio"></div>')
+ window.renderStudio($('studio'),{data,details,all,setup,open:openSession,remove:removeSession,history:()=>home(true)})
 }
 const back='<button class="back" onclick="home()">← Overview</button>'
 function setup(i){
  voice=false
  show(`<div class="narrow">${back}<h1>Set up your interview</h1><div class="card gap">
  <label for="track">Practice track</label><select id="track" onchange="configure()">${data.tracks.map((t,j)=>'<option '+(i===j?'selected':'')+'>'+esc(t)+'</option>').join('')}</select>
- <div id="personal"><p class="gap">Optional details help put relevant questions first by matching keywords.</p>
+ <div id="personal"><p class="gap">Add project details to prioritize relevant topics. Past scores guide your next session.</p>
  <label for="pdf">Résumé PDF · up to 3 MB, first four pages</label><input id="pdf" type="file" accept=".pdf" onchange="readPDF(this)">
  <textarea id="resume" rows="4" maxlength="10000" placeholder="Or paste your skills and project experience"></textarea>
  <label for="job">Job description</label><textarea id="job" rows="3" maxlength="6000" placeholder="Paste the role requirements"></textarea>
@@ -99,9 +84,22 @@ function openSession(s){
  <h2 id="question">${esc(q.q)}</h2>
  ${py?'<small>Python subset · One return expression. Use slicing, comparisons, +, −, %, one list comprehension, len, set, list, sum, sorted or reversed.</small>':sql?'<pre>candidates(name, score)\nAda  90   Sam  60   Jo  80   Tia  90</pre>':'<button class="outline" onclick="speak()">▷ Read aloud</button> <button class="outline" id="mic" onclick="dictate()">Dictate</button> <button id="voice" class="outline" onclick="toggleVoice()">Voice interview</button><p><small>Voice mode reads the question, listens and submits after a pause. Speech may use your browser’s online service.</small></p>'}
  <textarea aria-label="Answer" id="answer" rows="7" maxlength="4000" placeholder="${sql?'SELECT ...':'Type your answer here…'}"></textarea>
- <p id="output"></p><div class="row">${sql?'<button class="outline" onclick="testQuery()">Run '+(py?'tests':'query')+'</button>':''}<button onclick="sendAnswer(true)">Skip</button><button class="primary push" id="submit" onclick="sendAnswer(false)">Submit answer →</button></div>
+ <p id="output"></p><div class="row">${sql?'<button class="outline" onclick="testQuery()">Run '+(py?'tests':'query')+'</button>':''}<button id="skip" onclick="sendAnswer(true)">Skip</button><button class="primary push" id="submit" onclick="sendAnswer(false)">Submit answer →</button></div>
  <button id="fallback" hidden onclick="sendAnswer(false,'local')">Continue with local review</button></div>
  <p class="gap">Submitted answers are saved automatically. You can resume from History.</p></div>`)
+ if(!sql&&data.speech){
+   const controls=document.createElement('div')
+   controls.className='row'
+   $('answer').before(controls)
+   for(const live of data.livekit?[false,true]:[false]){
+     const btn=document.createElement('button')
+     btn.className='outline'
+     btn.textContent=live?'LiveKit room':'Offline Whisper'
+     btn.onclick=()=>offlineSpeech(btn,$('answer'),live)
+     controls.append(btn)
+   }
+   controls.insertAdjacentHTML('beforeend','<small>Pause to transcribe, then review before submitting.</small>')
+ }
  if(py)$('answer').value='def solve('+(q.index?'nums':'words')+'):\n    return '
  if(sql)$('answer').style.fontFamily='Consolas,monospace'
  if(!sql&&voice)listenTurn()
@@ -137,7 +135,9 @@ async function sendAnswer(skip,action='answer'){
  const answer=skip?'':$('answer').value.trim()
  if(!skip&&!answer)return warn('Write an answer or choose Skip.')
  $('submit').disabled=true
- $('submit').textContent='Reviewing…'
+ $('skip').disabled=true
+ window.stopLocal?.()
+ $('submit').textContent=current.ai?'Reviewing with local AI…':'Reviewing…'
  const session=current,box=$('answer')
  try{
  const result=await api('session/'+session.id+'/'+action,{answer,step:session.step})
@@ -145,6 +145,7 @@ async function sendAnswer(skip,action='answer'){
  }catch(e){
  if(!box.isConnected)return
  $('submit').disabled=false
+ $('skip').disabled=false
  $('submit').textContent='Retry'
  $('fallback').hidden=!session.ai
  warn(e.message)
@@ -152,12 +153,8 @@ async function sendAnswer(skip,action='answer'){
 }
 function report(s){
  voice=false
- const weak=s.items.filter(x=>x.score<70)
- show(`<div class="narrow">${back}<section class="hero"><div class="kicker">${esc(s.track)} · Session report</div><h1>${s.score}% average</h1><small>${s.items.filter(x=>x.answer).length} of ${s.items.length} answered · ${[...new Set(s.items.map(x=>x.mode))].join(' / ')}</small></section>
- <p>Skipped questions count as zero. Keyword coverage measures matching terms only and cannot verify correctness.</p>
- <div class="row"><button class="primary" onclick="setup(data.tracks.indexOf(current.track))">Practice again</button><button class="outline" onclick="window.print()">Print / Save PDF</button><button class="outline" id="replay" onclick="replay()">Listen to transcript</button></div>
- <h2 class="gap">Study plan</h2>${s.tips?.length?s.tips.map((x,i)=>'<p>Day '+(i+1)+' · '+esc(x)+'</p>').join(''):weak.length?weak.slice().sort((a,b)=>a.score-b.score).slice(0,3).map(x=>'<p>• '+esc(x.note)+'</p>').join(''):'<p>Try a different track and explain each answer with an example.</p>'}
- <h2 class="gap">Answer review</h2>${s.items.map((x,i)=>`<article class="card gap"><p>${x.mode} · ${x.score}%</p><h3>${i+1}. ${esc(x.q)}</h3><div class="answer">${esc(x.answer||'Skipped')}</div><p class="note gap">${esc(x.note)}</p>${x.sources?.length?'<details><summary>Study references</summary>'+x.sources.map(r=>'<p>'+esc(r.id)+' · '+esc(r.body)+'</p>').join('')+'</details>':''}</article>`).join('')}</div>`)
+ show('<div id="studio"></div>')
+ window.renderStudio($('studio'),{report:s,home:()=>home(),again:()=>setup(data.tracks.indexOf(s.track)),replay})
 }
 home()
 function toggleVoice(){
