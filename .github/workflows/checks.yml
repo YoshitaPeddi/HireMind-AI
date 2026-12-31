@@ -5,6 +5,11 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -13,5 +18,16 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python test_engine.py
       - run: python test_flow.py
+      - run: python test_agents.py
+      - run: python test_rag.py
+      - run: pip install -r services.txt
+      - run: python test_agents.py
+        env:
+          HIREMIND_REDIS: redis://127.0.0.1:6379/0
       - run: node --check web/app.js
+      - run: node --check web/studio.js
       - run: docker build -t hiremind .
+      - name: Smoke test the free container
+        run: |
+          docker run -d --name studio -p 127.0.0.1:8765:8765 hiremind
+          curl --fail --retry 12 --retry-all-errors --retry-delay 2 http://127.0.0.1:8765/health || (docker logs studio && exit 1)
